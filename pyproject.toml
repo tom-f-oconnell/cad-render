@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cad-render"
+version = "0.1.0"
+description = "Headless numpy renderer for pictures of build123d parts"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["build123d", "numpy", "pillow"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+py-modules = ["cad_render"]

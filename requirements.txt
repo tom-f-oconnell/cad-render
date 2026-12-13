@@ -1,0 +1,8 @@
+# Development environment, pinned to what pet-running-wheel and
+# phone-pole-mount use: venv/bin/pip install -r requirements.txt -e .
+build123d==0.13.0
+cadquery-ocp-novtk==8.0.1.1.0
+cadquery-ocp-proxy==8.0.1.1.0
+numpy==2.5.5
+pillow==13.0.0
+pytest==9.2.0
