@@ -11,7 +11,7 @@ build does. It is the preview renderer shared by
 Add it to a project's `requirements.txt`, pinned to a tag:
 
 ```
-cad-render @ git+https://github.com/tom-f-oconnell/cad-render@v0.1.0
+cad-render @ git+https://github.com/tom-f-oconnell/cad-render@v0.2.0
 ```
 
 ```python
@@ -28,6 +28,19 @@ cr.save(img, "out/box.png")
   flat shaded, outlined where depth or surface direction jumps.
   `clip=(point, normal)` cuts away everything on the normal's side, for a
   section view.
+* `render(..., dimensions=True)` adds dimension lines for the overall size
+  along x, y and z, outside the picture: level sizes below it, upright ones
+  beside it. An axis that points along the view is written in the corner
+  instead. To dimension only part of what is drawn, pass those meshes, or an
+  `Extent`; a list of them gives each its own lines, the later ones further
+  out:
+
+  ```python
+  cr.render([body, arm], dimensions=[[body], cr.extent_of([arm], axes="x", label="arm")])
+  ```
+
+  Sizes are in the model's units, followed by `units` ("mm" unless you say
+  otherwise). The part is drawn a little smaller to make room.
 * `contact_sheet` tiles pictures with captions, and `save` writes one,
   making folders as needed.
 

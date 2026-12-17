@@ -50,3 +50,53 @@ def test_clip_shows_the_inside_of_a_hollow_part():
     # outlines where the walls are sliced
     a, b = np.asarray(outside).sum(axis=2), np.asarray(cut).sum(axis=2)
     assert (b < 200).sum() > (a < 200).sum()
+
+
+def ink(img, box):
+    """How many pixels in ``box`` (x0, y0, x1, y1) are neither white nor the part's colour."""
+    px = np.asarray(img.crop(box)).astype(int)
+    return int(((np.abs(px - 255).sum(axis=2) > 60) & (px.max(axis=2) - px.min(axis=2) < 30)).sum())
+
+
+def test_dimension_lines_measure_the_box_they_are_given():
+    body = cr.mesh_of(Box(120, 60, 200))
+    arm = cr.mesh_of(Pos(110, 0, 20) * Box(100, 12, 12))
+    right, up, _ = cr._basis((0, 1, 0))
+    extents = [cr.extent_of([body]), cr.extent_of([arm], "x", "arm")]
+    lines, notes = cr.dimension_lines(extents, np.vstack([body.vertices, arm.vertices]), right, up)
+    assert [ln["text"] for ln in lines] == ["x 120", "z 200", "arm x 100"]
+    assert notes == [("y 60", "(along the view)")]  # seen from the front, y has no length to draw
+    for ln, axis, length in zip(lines, "xzx", (120, 200, 100)):
+        assert abs(ln["b"] - ln["a"])["xyz".index(axis)] == pytest.approx(length)
+    x, z, arm_x = lines
+    # level sizes go below the picture and upright ones beside it, clear of everything drawn
+    assert x["normal"] == pytest.approx([0, -1]) and z["normal"][1] == pytest.approx(0) and abs(z["normal"][0]) == pytest.approx(1)
+    assert x["out"] == pytest.approx(0) and z["out"] == pytest.approx(100)  # past the arm, which sticks out 100
+    assert (x["level"], arm_x["level"], z["level"]) == (0, 1, 0)  # the second line on a side goes further out
+
+
+def test_dimensions_true_is_the_extent_of_everything():
+    meshes = [cr.mesh_of(Box(10, 20, 30)), cr.mesh_of(Pos(40, 0, 0) * Box(10, 10, 10))]
+    right, up, _ = cr._basis((-1, 1.4, -0.8))
+    lines, notes = cr.dimension_lines(cr._extents(True, meshes), np.vstack([m.vertices for m in meshes]), right, up)
+    assert sorted(ln["text"] for ln in lines) == ["x 50", "y 20", "z 30"] and notes == []
+    assert cr._extents(None, meshes) == [] and cr._extents(meshes[:1], meshes)[0].hi == pytest.approx((5, 10, 15))
+    assert cr._size_text(12.5) == "12.5" and cr._size_text(12.0) == "12" and cr._size_text(368.4) == "368"
+
+
+def test_render_draws_dimension_lines_outside_the_part():
+    box = [cr.mesh_of(Box(100, 40, 60), (0.9, 0.5, 0.2))]
+    plain = cr.render(box, view_dir=(0, 1, 0), size=(400, 300))
+    with_dims = cr.render(box, view_dir=(0, 1, 0), size=(400, 300), dimensions=True)
+    assert with_dims.size == (400, 300)
+    part = lambda img: (np.asarray(img).astype(int).max(axis=2) - np.asarray(img).astype(int).min(axis=2) > 60)  # noqa: E731
+    rows, cols = np.nonzero(part(with_dims))
+    # the part is drawn smaller, to make room
+    assert cols.max() - cols.min() < np.nonzero(part(plain))[1].max() - np.nonzero(part(plain))[1].min()
+    # grey ink below it (x) and beside it (z), and none in a picture without dimensions
+    below, beside = (0, rows.max() + 4, 400, 300), (0, 0, cols.min() - 4, 300)
+    other = (cols.max() + 4, 0, 400, 300)
+    assert ink(with_dims, below) > 150 and max(ink(with_dims, beside), ink(with_dims, other)) > 100
+    assert ink(plain, (0, 0, 400, 300)) < 5 * 400  # only the part's outline
+    with pytest.raises(ValueError, match="too small"):
+        cr.render(box, size=(60, 40), dimensions=True)
