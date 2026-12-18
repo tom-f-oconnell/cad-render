@@ -10,6 +10,11 @@ be closed solids with outward winding, as :func:`tessellate` makes them.
 
 ``render(..., dimensions=True)`` adds dimension lines for the overall size
 along x, y and z; an :class:`Extent` dimensions something else instead.
+
+A :class:`Shot` frames several poses of a scene alike, and draws each with a
+title and with callouts: texts in the margins, each with a line to a point of
+the model.  :func:`contact_sheet` tiles such pictures, and :func:`animation`
+shows them one after the other.
 """
 
 from __future__ import annotations
@@ -375,18 +380,142 @@ def _label(draw, centre, text: str, font, size, taken: list) -> None:
     draw.text((x - x0, y - y0), text, fill=_DIM_INK, font=font)
 
 
-def contact_sheet(images: list[Image.Image], labels: list[str], columns: int = 2) -> Image.Image:
-    """Tile pictures in a grid with a caption under each."""
+_INK = (55, 55, 60)  # callouts, unless they are given a colour
+_TITLE_INK = (20, 20, 20)
+
+
+class Shot:
+    """How a scene is framed, so that every pose of it is drawn at the same
+    place and scale, with room above the drawing for a title and beside it for
+    callouts.
+
+        poses = [[mesh_of(part, colour) for part in scene(lift)] for lift in (0, 30)]
+        shot = Shot(poses, view_dir=(-0.5, 1, -0.45))
+        frames = [shot.draw(pose, "The lift", f"Step {i + 1}", [("the bar", (0, 0, 80))]) for i, pose in enumerate(poses)]
+
+    Args:
+        poses: the meshes of every pose that will be drawn.  The frame is the
+            box around all of them, so nothing moves out of the picture.
+        size: of a finished picture, in pixels.
+        top: pixels kept free above the drawing.
+        side: pixels kept free on each side of it.
+    """
+
+    def __init__(self, poses: list[list[Mesh]], view_dir=(-1.0, 1.4, -0.8), size=(1300, 960), top: int = 120, side: int = 285, up=(0, 0, 1)):
+        self.view_dir, self.up_dir, self.size, self.top = view_dir, up, size, top
+        pts = np.vstack([m.vertices for pose in poses for m in pose])
+        lo, hi = pts.min(axis=0), pts.max(axis=0)
+        corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+        self.right, self.up, _ = _basis(view_dir, up)
+        u, v = corners @ self.right, corners @ self.up
+        self.cu, self.cv = (u.min() + u.max()) / 2, (v.min() + v.max()) / 2
+        self.w, self.h = size[0], size[1] - top
+        if self.w <= 2 * side or self.h <= 24:
+            raise ValueError(f"a picture of {size[0]} x {size[1]} leaves no room for the drawing")
+        self.scale = min((self.w - 2 * side) / max(u.max() - u.min(), 1e-9), (self.h - 24) / max(v.max() - v.min(), 1e-9))
+        # a mesh without triangles: it is not drawn, but keeps render's frame where this one is
+        self.anchor = Mesh(corners, np.zeros((0, 3), dtype=np.int64))
+
+    def px(self, point) -> tuple[float, float]:
+        """Where a point of the model is in a finished picture."""
+        p = np.asarray(point, float)
+        return (float((p @ self.right - self.cu) * self.scale + self.w / 2), float(self.h / 2 - (p @ self.up - self.cv) * self.scale + self.top))
+
+    def render(self, meshes: list[Mesh], **kw) -> Image.Image:
+        """Only the drawing, without the room above it: ``size[0]`` wide and ``size[1] - top`` high."""
+        return render(list(meshes) + [self.anchor], view_dir=self.view_dir, up=self.up_dir, size=(self.w, self.h), scale=self.scale, **kw)
+
+    def draw(self, meshes: list[Mesh], title: str = "", text: str = "", callouts=()) -> Image.Image:
+        """A picture of one pose.
+
+        Args:
+            title: one line, top left.
+            text: under it, in smaller type; may have several lines.
+            callouts: ``(text, point)`` or ``(text, point, colour)`` each,
+                with the point in the model's coordinates and the colour as
+                red, green and blue up to 255.
+        """
+        img = Image.new("RGB", self.size, "white")
+        img.paste(self.render(meshes), (0, self.top))
+        d = ImageDraw.Draw(img)
+        if title:
+            d.text((18, 12), title, fill=_TITLE_INK, font=_font(27))
+        if text:
+            d.multiline_text((18, 52), text, fill=_TITLE_INK, font=_font(21), spacing=5)
+        draw_callouts(img, [(c[0], self.px(c[1]), c[2] if len(c) > 2 else _INK) for c in callouts], top=self.top)
+        return img
+
+
+def draw_callouts(img: Image.Image, marks, top: int = 0, font_px: int = 19) -> None:
+    """Write each text in the margin nearest its point, with a line to the point.
+
+    Args:
+        marks: ``(text, (x, y), colour)`` each, the point in pixels of ``img``.
+        top: pixels at the top of the picture to keep clear.
+
+    Texts on one side are kept in the order of their points and off each
+    other; if there are more than fit, the lowest ones are moved up.
+    """
+    d = ImageDraw.Draw(img)
+    size, font = img.size, _font(font_px)
+    for left in (True, False):
+        mine = sorted((m for m in marks if (m[1][0] < size[0] / 2) == left), key=lambda m: m[1][1])
+        placed, y_min = [], top + 6.0
+        for text, at, ink in mine:
+            x0, y0, x1, y1 = d.multiline_textbbox((0, 0), text, font=font, spacing=3)
+            tw, th = x1 - x0, y1 - y0
+            y = max(at[1] - th / 2, y_min)
+            placed.append([text, at, ink, tw, th, y])
+            y_min = y + th + 14
+        over = y_min - 14 - (size[1] - 8)  # past the bottom: move the last ones up
+        for row in reversed(placed):
+            if over <= 0:
+                break
+            row[5] -= over
+        for i in range(len(placed) - 1, 0, -1):
+            placed[i - 1][5] = min(placed[i - 1][5], placed[i][5] - placed[i - 1][4] - 14)
+        for text, at, ink, tw, th, y in placed:
+            x = 14 if left else size[0] - 14 - tw
+            d.multiline_text((x, y), text, fill=ink, font=font, spacing=3, align="left" if left else "right")
+            d.line([(x + tw + 7 if left else x - 7, y + th / 2 + 3), at], fill=ink, width=2)
+            d.ellipse([at[0] - 4, at[1] - 4, at[0] + 4, at[1] + 4], fill=ink)
+
+
+def contact_sheet(images: list[Image.Image], labels: list[str] | None = None, columns: int = 2, frame: bool = False) -> Image.Image:
+    """Tile pictures in a grid, with a caption under each if ``labels`` are
+    given, and a thin line around each if ``frame``."""
     w, h = images[0].size
     rows = (len(images) + columns - 1) // columns
-    pad = 34
+    pad = 34 if labels else 0
     sheet = Image.new("RGB", (columns * w, rows * (h + pad)), "white")
     draw = ImageDraw.Draw(sheet)
-    for k, (im, label) in enumerate(zip(images, labels)):
+    for k, im in enumerate(images):
         x, y = (k % columns) * w, (k // columns) * (h + pad)
         sheet.paste(im, (x, y))
-        draw.text((x + 14, y + h + 8), label, fill=(20, 20, 20))
+        if labels:
+            draw.text((x + 14, y + h + 8), labels[k], fill=(20, 20, 20))
+        if frame:
+            draw.rectangle([x, y, x + w - 1, y + h - 1], outline=(200, 200, 205))
     return sheet
+
+
+def animation(images: list[Image.Image], path: str | Path, seconds: float = 3.5, last: float = 2.0, scale: float = 1.0) -> Path:
+    """Write pictures as a GIF that shows each for ``seconds``, the final one
+    ``last`` times as long, and then starts again.
+
+    Args:
+        scale: of the GIF against the pictures; under 1 for a smaller file.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frames = []
+    for im in images:
+        if scale != 1.0:
+            im = im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))), Image.LANCZOS)
+        frames.append(im.quantize(128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE))
+    ms = [int(seconds * 1000)] * (len(frames) - 1) + [int(seconds * last * 1000)]
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=ms, loop=0)
+    return path
 
 
 def save(img: Image.Image, path: str | Path) -> Path:

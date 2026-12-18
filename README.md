@@ -11,7 +11,7 @@ build does. It is the preview renderer shared by
 Add it to a project's `requirements.txt`, pinned to a tag:
 
 ```
-cad-render @ git+https://github.com/tom-f-oconnell/cad-render@v0.2.0
+cad-render @ git+https://github.com/tom-f-oconnell/cad-render@v0.3.0
 ```
 
 ```python
@@ -41,7 +41,28 @@ cr.save(img, "out/box.png")
 
   Sizes are in the model's units, followed by `units` ("mm" unless you say
   otherwise). The part is drawn a little smaller to make room.
-* `contact_sheet` tiles pictures with captions, and `save` writes one,
+* `Shot(poses, view_dir, size)` frames several poses of a scene alike: the
+  drawing stays at the same place and scale while parts move, with room above
+  it for a title and beside it for callouts. `shot.draw(pose, title, text,
+  callouts)` draws one pose, and writes each callout in the margin nearest
+  its point, with a line to it:
+
+  ```python
+  poses = [[cr.mesh_of(part, colour) for part in scene(lift)] for lift in (0, 30)]
+  shot = cr.Shot(poses, view_dir=(-0.5, 1, -0.45))
+  frames = [shot.draw(pose, "The lift", f"Step {i + 1} of 2",
+                      [("the bar", (0, 0, 80)), ("air in", (10, 4, 120), (30, 100, 195))])
+            for i, pose in enumerate(poses)]
+  cr.save(cr.contact_sheet(frames, frame=True), "out/steps.png")
+  cr.animation(frames, "out/steps.gif", seconds=3.5, scale=0.75)
+  ```
+
+  A callout's point is in the model's coordinates, and its colour, if given,
+  is red, green and blue up to 255. `shot.px(point)` gives where a point is
+  in the picture, and `draw_callouts` writes callouts on any picture, given
+  points in pixels.
+* `contact_sheet` tiles pictures, with captions if given. `animation` writes
+  them as a GIF that shows one after the other. `save` writes one picture,
   making folders as needed.
 
 Meshes must be closed solids with outward winding, which is what
