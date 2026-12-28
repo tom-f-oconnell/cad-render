@@ -1,3 +1,6 @@
+import shutil
+import subprocess
+
 import numpy as np
 import pytest
 from build123d import Box, Plane, Pos
@@ -180,3 +183,58 @@ def test_animation_shows_each_picture_in_turn(tmp_path):
         gif.seek(k)
         seen.append((gif.info["duration"], gif.convert("RGB").getpixel((10, 7))))
     assert seen == [(1500, (255, 0, 0)), (1500, (0, 128, 0)), (3000, (0, 0, 255))]
+
+
+def test_animation_with_a_time_for_each_picture(tmp_path):
+    frames = [Image.new("RGB", (40, 30), colour) for colour in ("red", "green")]
+    gif = Image.open(cr.animation(frames, tmp_path / "steps.gif", seconds=[0.1, 0.7]))
+    seen = []
+    for k in range(2):
+        gif.seek(k)
+        seen.append(gif.info["duration"])
+    assert seen == [100, 700]
+
+
+def test_a_moved_mesh_is_the_moved_part():
+    from build123d import Box, Pos, Rot
+
+    where = Pos(5, -3, 2) * Rot(0, 0, 90)
+    there = cr.mesh_of(where * Box(10, 20, 30))
+    moved = cr.mesh_of(Box(10, 20, 30)).moved(where)
+    assert np.allclose(there.vertices.min(axis=0), moved.vertices.min(axis=0)) and np.allclose(there.vertices.max(axis=0), moved.vertices.max(axis=0))
+    shifted = moved.moved(np.array([[1, 0, 0, 1], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1.0]]))
+    assert np.allclose(shifted.vertices - moved.vertices, (1, 0, 0))
+
+
+def test_tween_moves_numbers_and_keeps_the_rest():
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class State:
+        lift: float = 0.0
+        at: tuple = (0.0, 0.0)
+        holds: int = 0
+        name: str = "a"
+
+    a, b = State(), State(10.0, (2.0, 4.0), 1, "b")
+    assert cr.tween(a, b, 0.5) == State(5.0, (1.0, 2.0), 0, "a")
+    assert cr.tween(a, b, 1.0) == b
+    assert cr.ease(0.0) == 0.0 and cr.ease(1.0) == 1.0 and cr.ease(0.5) == 0.5
+
+
+def test_a_sliver_is_drawn_whole():
+    """Long thin triangles are sampled more sparsely across: no pixel inside one may be left out."""
+    v = np.array([[0, 0, 0], [100, 0, 0], [100, 0, 3], [0, 0, 60], [100, 0, 57], [100, 0, 60]], float)
+    img = np.asarray(cr.render([cr.Mesh(v, np.array([[0, 1, 2], [3, 4, 5]]), (1, 0, 0))], view_dir=(0, 1, 0), size=(500, 320), supersample=1).convert("L"))
+    ink = img < 200
+    for x in range(120, 460, 20):  # each column has two unbroken runs of ink
+        runs = np.flatnonzero(np.diff(np.concatenate([[0], ink[:, x].astype(int), [0]])))
+        assert len(runs) == 4
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_movie_is_as_long_as_asked(tmp_path):
+    frames = (Image.new("RGB", (41, 30), colour) for colour in ("red", "green", "blue"))
+    path = cr.movie(frames, tmp_path / "steps.mp4", fps=10, seconds=[0.1, 0.5, 0.2])
+    out = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames,width", "-of", "csv=p=0", path], capture_output=True, text=True).stdout
+    assert out.strip() == "40,8"

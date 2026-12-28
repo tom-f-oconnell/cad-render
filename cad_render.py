@@ -14,12 +14,13 @@ along x, y and z; an :class:`Extent` dimensions something else instead.
 A :class:`Shot` frames several poses of a scene alike, and draws each with a
 title and with callouts: texts in the margins, each with a line to a point of
 the model.  :func:`contact_sheet` tiles such pictures, and :func:`animation`
-shows them one after the other.
+(GIF) and :func:`movie` (MP4) show them one after the other; :meth:`Mesh.moved`
+and :func:`tween` make the poses in between.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +32,16 @@ class Mesh:
     vertices: np.ndarray  # (n, 3)
     triangles: np.ndarray  # (m, 3) int
     color: tuple[float, float, float] = (0.7, 0.7, 0.72)
+
+    def moved(self, location) -> "Mesh":
+        """This mesh at a build123d ``Location``, or moved by a 4x4 matrix.
+
+        An animation then meshes each part once and only moves it."""
+        if hasattr(location, "wrapped"):
+            t = location.wrapped.Transformation()
+            location = [[t.Value(r, c) for c in range(1, 5)] for r in range(1, 4)]
+        m = np.asarray(location, float)
+        return Mesh(self.vertices @ m[:3, :3].T + m[:3, 3], self.triangles, self.color)
 
 
 @dataclass
@@ -186,14 +197,28 @@ def render(
             axis=0,
         )
         steps = np.ceil(edge * 1.6).astype(int) + 1
-        for k in np.unique(steps):
-            sel = np.nonzero(steps == k)[0]
-            i, j = np.meshgrid(np.arange(k + 1), np.arange(k + 1), indexing="ij")
-            ok = (i + j) <= k
-            b0 = (i[ok] / k).astype(float)
-            b1 = (j[ok] / k).astype(float)
-            b2 = 1.0 - b0 - b1
-            bary = np.stack([b0, b1, b2], axis=1)  # (K, 3)
+        # A sliver (a long flat strip meshes into them) is sampled as a fan from the corner opposite its shortest
+        # side, with few samples across: on the full grid nearly all would land on pixels already sampled.
+        sides = np.stack([np.linalg.norm(e[:, (c + 1) % 3] - e[:, (c + 2) % 3], axis=1) for c in range(3)], axis=1)
+        apex = sides.argmin(axis=1)
+        across = np.ceil(sides.min(axis=1) * 1.6).astype(int) + 1
+        thin = 2 * across < steps
+        across = np.where(thin, 2 ** np.ceil(np.log2(across)).astype(int), 0)  # rounded up, for fewer groups
+        steps = np.where(thin & (steps > 16), np.ceil(steps / 8).astype(int) * 8, steps)
+        for k, ka, corner in np.unique(np.stack([steps, across, np.where(thin, apex, 0)], axis=1), axis=0):
+            sel = np.nonzero((steps == k) & (across == ka) & (~thin | (apex == corner)))[0]
+            if ka:
+                i, j = np.meshgrid(np.arange(k + 1) / k, np.arange(ka + 1) / ka, indexing="ij")
+                bary = np.zeros((i.size, 3))  # (K, 3)
+                bary[:, corner] = 1 - i.ravel()
+                bary[:, (corner + 1) % 3] = (i * (1 - j)).ravel()
+                bary[:, (corner + 2) % 3] = (i * j).ravel()
+            else:
+                i, j = np.meshgrid(np.arange(k + 1), np.arange(k + 1), indexing="ij")
+                ok = (i + j) <= k
+                b0 = (i[ok] / k).astype(float)
+                b1 = (j[ok] / k).astype(float)
+                bary = np.stack([b0, b1, 1.0 - b0 - b1], axis=1)  # (K, 3)
             # Chunk so a huge group never allocates gigabytes.
             chunk = max(1, int(4_000_000 // len(bary)))
             for s in range(0, len(sel), chunk):
@@ -499,11 +524,67 @@ def contact_sheet(images: list[Image.Image], labels: list[str] | None = None, co
     return sheet
 
 
-def animation(images: list[Image.Image], path: str | Path, seconds: float = 3.5, last: float = 2.0, scale: float = 1.0) -> Path:
+def ease(t: float) -> float:
+    """0..1 to 0..1, slow at both ends: how a mechanism starts and stops."""
+    t = min(max(t, 0.0), 1.0)
+    return t * t * (3 - 2 * t)
+
+
+def tween(a, b, t: float):
+    """Between two states of a scene, ``t`` from 0 to 1.
+
+    The states are numbers, or tuples, lists, dicts or dataclasses of them.
+    What isn't a number (a name, None, a flag, an int that counts something)
+    stays as in ``a`` until ``t`` is 1."""
+    if t >= 1.0:
+        return b
+    if isinstance(a, float) and isinstance(b, (int, float)) and not isinstance(b, bool):
+        return a + (b - a) * t
+    if is_dataclass(a) and type(a) is type(b):
+        return replace(a, **{f.name: tween(getattr(a, f.name), getattr(b, f.name), t) for f in fields(a) if f.init})
+    if isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys():
+        return {k: tween(a[k], b[k], t) for k in a}
+    if isinstance(a, (tuple, list)) and type(a) is type(b) and len(a) == len(b):
+        return type(a)(tween(x, y, t) for x, y in zip(a, b))
+    return a
+
+
+def movie(images, path: str | Path, fps: float = 20.0, seconds: list[float] | None = None) -> Path:
+    """Write pictures as an MP4, with ffmpeg: smaller and smoother than a GIF for motion.
+
+    Args:
+        images: a list, or a generator so that they need not all be kept.
+        seconds: how long to show each; one frame each if not given.
+    """
+    import subprocess
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    proc = None
+    for i, im in enumerate(images):
+        im = im.convert("RGB")
+        if proc is None:
+            w, h = im.width // 2 * 2, im.height // 2 * 2  # what H.264 takes
+            cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", f"{fps:g}", "-i", "-"]
+            cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-movflags", "+faststart", str(path)]
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        raw = im.crop((0, 0, w, h)).tobytes()
+        for _ in range(max(1, round(seconds[i] * fps)) if seconds else 1):
+            proc.stdin.write(raw)
+    if proc is None:
+        raise ValueError("no pictures")
+    proc.stdin.close()
+    if proc.wait():
+        raise RuntimeError("ffmpeg could not write the movie")
+    return path
+
+
+def animation(images: list[Image.Image], path: str | Path, seconds: float | list[float] = 3.5, last: float = 2.0, scale: float = 1.0) -> Path:
     """Write pictures as a GIF that shows each for ``seconds``, the final one
     ``last`` times as long, and then starts again.
 
     Args:
+        seconds: for all, or a list with one for each picture (``last`` is then not used).
         scale: of the GIF against the pictures; under 1 for a smaller file.
     """
     path = Path(path)
@@ -513,7 +594,9 @@ def animation(images: list[Image.Image], path: str | Path, seconds: float = 3.5,
         if scale != 1.0:
             im = im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))), Image.LANCZOS)
         frames.append(im.quantize(128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE))
-    ms = [int(seconds * 1000)] * (len(frames) - 1) + [int(seconds * last * 1000)]
+    if isinstance(seconds, (int, float)):
+        seconds = [seconds] * (len(frames) - 1) + [seconds * last]
+    ms = [int(round(s * 1000)) for s in seconds]
     frames[0].save(path, save_all=True, append_images=frames[1:], duration=ms, loop=0)
     return path
 

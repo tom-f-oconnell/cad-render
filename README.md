@@ -11,7 +11,7 @@ build does. It is the preview renderer shared by
 Add it to a project's `requirements.txt`, pinned to a tag:
 
 ```
-cad-render @ git+https://github.com/tom-f-oconnell/cad-render@v0.3.0
+cad-render @ git+https://github.com/tom-f-oconnell/cad-render@v0.4.0
 ```
 
 ```python
@@ -62,8 +62,15 @@ cr.save(img, "out/box.png")
   in the picture, and `draw_callouts` writes callouts on any picture, given
   points in pixels.
 * `contact_sheet` tiles pictures, with captions if given. `animation` writes
-  them as a GIF that shows one after the other. `save` writes one picture,
+  them as a GIF that shows one after the other, for a time each or a list of times. `save` writes one picture,
   making folders as needed.
+
+* For motion, mesh each part once and only move it: `mesh.moved(location)`
+  takes a build123d `Location` or a 4x4 matrix. `tween(a, b, t)` gives the
+  state between two (numbers, tuples, dicts or dataclasses of them), `ease`
+  makes a mechanism start and stop gently, and `movie(frames, "x.mp4", fps)`
+  writes an MP4 with ffmpeg, taking a generator so that long ones fit in
+  memory.
 
 Meshes must be closed solids with outward winding, which is what
 `tessellate` makes. Except in section views, triangles facing away from the
