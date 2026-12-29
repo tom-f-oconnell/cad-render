@@ -32,6 +32,12 @@ class Mesh:
     triangles: np.ndarray  # (m, 3) int
     color: tuple[float, float, float] = (0.7, 0.7, 0.72)
 
+    def moved(self, offset=(0, 0, 0), rotation=None) -> Mesh:
+        """A copy turned by ``rotation`` (a 3 x 3 matrix) about the origin,
+        then shifted by ``offset``: one meshed part, drawn in many poses."""
+        v = self.vertices if rotation is None else self.vertices @ np.asarray(rotation, float).T
+        return Mesh(v + np.asarray(offset, float), self.triangles, self.color)
+
 
 @dataclass
 class Extent:
@@ -89,6 +95,17 @@ def tessellate(shape, tolerance: float = 0.08, angular: float = 0.35):
 def mesh_of(shape, color=(0.7, 0.7, 0.72), tolerance: float = 0.08, angular: float = 0.35) -> Mesh:
     v, t = tessellate(shape, tolerance, angular)
     return Mesh(v, t, color)
+
+
+def read_stl(path, color=(0.7, 0.7, 0.72), scale: float = 1.0) -> Mesh:
+    """A binary STL file as a :class:`Mesh`, its sizes multiplied by ``scale``
+    (1000 for a file in metres, to draw it in mm)."""
+    raw = Path(path).read_bytes()
+    count = int.from_bytes(raw[80:84], "little")
+    if len(raw) != 84 + 50 * count:
+        raise ValueError(f"{path} is not a binary STL file")
+    rec = np.frombuffer(raw, dtype=[("n", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")], offset=84, count=count)
+    return Mesh(rec["v"].reshape(-1, 3).astype(float) * scale, np.arange(3 * count).reshape(-1, 3), color)
 
 
 def _basis(view_dir, up=(0, 0, 1)):
@@ -175,25 +192,21 @@ def render(
         sz = tri @ d
         shade = np.abs(n @ light)
         shade = 0.38 + 0.62 * shade
-        # Sample each triangle on a barycentric grid finer than a pixel.
+        # Sample each triangle finer than a pixel: in rows along its longest
+        # edge, so that a long sliver costs its area and not its length squared.
         e = np.stack([sx, sy], axis=-1)
-        edge = np.max(
-            [
-                np.linalg.norm(e[:, 0] - e[:, 1], axis=1),
-                np.linalg.norm(e[:, 1] - e[:, 2], axis=1),
-                np.linalg.norm(e[:, 2] - e[:, 0], axis=1),
-            ],
-            axis=0,
-        )
-        steps = np.ceil(edge * 1.6).astype(int) + 1
-        for k in np.unique(steps):
-            sel = np.nonzero(steps == k)[0]
-            i, j = np.meshgrid(np.arange(k + 1), np.arange(k + 1), indexing="ij")
-            ok = (i + j) <= k
-            b0 = (i[ok] / k).astype(float)
-            b1 = (j[ok] / k).astype(float)
-            b2 = 1.0 - b0 - b1
-            bary = np.stack([b0, b1, b2], axis=1)  # (K, 3)
+        sides = np.stack([np.linalg.norm(e[:, (i + 1) % 3] - e[:, i], axis=1) for i in range(3)], axis=1)
+        first = np.argmax(sides, axis=1)  # the corner that the longest edge starts from
+        turn = (first[:, None] + np.arange(3)) % 3  # corners in order: that edge's two, then the one opposite
+        sx, sy, sz = (np.take_along_axis(q, turn, axis=1) for q in (sx, sy, sz))
+        if side is not None:
+            side = np.take_along_axis(side, turn, axis=1)
+        longest = sides.max(axis=1)
+        area2 = np.abs((sx[:, 1] - sx[:, 0]) * (sy[:, 2] - sy[:, 0]) - (sx[:, 2] - sx[:, 0]) * (sy[:, 1] - sy[:, 0]))
+        steps = np.stack([_steps(longest), _steps(area2 / np.maximum(longest, 1e-9))], axis=1)
+        for along, across in np.unique(steps, axis=0):
+            sel = np.nonzero((steps[:, 0] == along) & (steps[:, 1] == across))[0]
+            bary = _rows(int(along), int(across))  # (K, 3)
             # Chunk so a huge group never allocates gigabytes.
             chunk = max(1, int(4_000_000 // len(bary)))
             for s in range(0, len(sel), chunk):
@@ -249,6 +262,25 @@ def render(
 
         _draw_dimensions(out, extents, pts, right, true_up, to_px, font_px, units)
     return out
+
+
+def _steps(length: np.ndarray) -> np.ndarray:
+    """How many steps to sample ``length`` pixels in, rounded up to one of a
+    few values so that many triangles share a grid."""
+    n = np.ceil(length * 1.6).astype(int) + 1
+    coarse = np.ceil(1.15 ** np.ceil(np.log(n) / np.log(1.15) - 1e-9)).astype(int)
+    return np.where(n <= 8, n, np.maximum(coarse, n))
+
+
+def _rows(along: int, across: int) -> np.ndarray:
+    """Barycentric coordinates (K, 3) of points in rows that run along a
+    triangle's first edge, each row shorter than the one before."""
+    rows = []
+    for t in np.linspace(0.0, 1.0, across + 1):
+        n = int(np.ceil(along * (1.0 - t)))
+        s = np.linspace(0.0, 1.0, n + 1) if n else np.zeros(1)
+        rows.append(np.stack([(1 - t) * (1 - s), (1 - t) * s, np.full(len(s), t)], axis=1))
+    return np.vstack(rows)
 
 
 _DIM_GAP, _DIM_STEP = 16.0, 14.0  # pixels from the picture to the first line, and between lines (plus the text)
@@ -425,7 +457,7 @@ class Shot:
         """Only the drawing, without the room above it: ``size[0]`` wide and ``size[1] - top`` high."""
         return render(list(meshes) + [self.anchor], view_dir=self.view_dir, up=self.up_dir, size=(self.w, self.h), scale=self.scale, **kw)
 
-    def draw(self, meshes: list[Mesh], title: str = "", text: str = "", callouts=()) -> Image.Image:
+    def draw(self, meshes: list[Mesh], title: str = "", text: str = "", callouts=(), dimensions=None, units: str = "mm") -> Image.Image:
         """A picture of one pose.
 
         Args:
@@ -434,9 +466,13 @@ class Shot:
             callouts: ``(text, point)`` or ``(text, point, colour)`` each,
                 with the point in the model's coordinates and the colour as
                 red, green and blue up to 255.
+            dimensions, units: as for ``render``. The lines go outside the box
+                around all poses, in the room that ``side`` keeps free.
         """
+        if dimensions is True:  # of this pose, not of the frame around all of them
+            dimensions = list(meshes)
         img = Image.new("RGB", self.size, "white")
-        img.paste(self.render(meshes), (0, self.top))
+        img.paste(self.render(meshes, dimensions=dimensions, units=units), (0, self.top))
         d = ImageDraw.Draw(img)
         if title:
             d.text((18, 12), title, fill=_TITLE_INK, font=_font(27))

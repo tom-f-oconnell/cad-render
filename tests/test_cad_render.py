@@ -180,3 +180,47 @@ def test_animation_shows_each_picture_in_turn(tmp_path):
         gif.seek(k)
         seen.append((gif.info["duration"], gif.convert("RGB").getpixel((10, 7))))
     assert seen == [(1500, (255, 0, 0)), (1500, (0, 128, 0)), (3000, (0, 0, 255))]
+
+
+def test_a_long_sliver_costs_its_area_and_leaves_no_gaps():
+    """A 1 mm x 1000 mm strip: solid along its whole length, from few samples."""
+    along, across = cr._steps(np.array([1000.0]))[0], cr._steps(np.array([1.0]))[0]
+    assert len(cr._rows(along, across)) < 10 * along  # along * along / 2 before
+    strip = cr.mesh_of(Box(1000, 8, 8))
+    img = np.asarray(cr.render([strip], view_dir=(0, 1, 0), size=(1100, 60), supersample=1).convert("L"))
+    row = img[30]
+    drawn = np.nonzero(row < 250)[0]
+    assert len(drawn) > 900 and np.array_equal(drawn, np.arange(drawn[0], drawn[-1] + 1))
+
+
+def test_rows_cover_the_triangle():
+    b = cr._rows(40, 12)
+    assert np.allclose(b.sum(axis=1), 1) and b.min() >= 0
+    for corner in np.eye(3):
+        assert np.isclose(np.abs(b - corner).sum(axis=1).min(), 0)
+
+
+def test_read_stl_and_moved(tmp_path):
+    box = cr.mesh_of(Box(10, 20, 30))
+    rec = np.zeros(len(box.triangles), dtype=[("n", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")])
+    rec["v"] = box.vertices[box.triangles] / 1000
+    path = tmp_path / "box.stl"
+    path.write_bytes(bytes(80) + np.uint32(len(rec)).tobytes() + rec.tobytes())
+    mesh = cr.read_stl(path, color=(1, 0, 0), scale=1000)
+    assert mesh.color == (1, 0, 0)
+    assert np.allclose(np.ptp(mesh.vertices, axis=0), (10, 20, 30), atol=1e-3)
+    quarter = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    moved = mesh.moved((100, 0, 0), quarter)
+    assert np.allclose(np.ptp(moved.vertices, axis=0), (20, 10, 30), atol=1e-3)
+    assert np.allclose(moved.vertices.mean(axis=0)[0], 100, atol=1e-3)
+    with pytest.raises(ValueError):
+        path.write_bytes(b"solid box\nendsolid\n" * 10)
+        cr.read_stl(path)
+
+
+def test_shot_draws_dimensions_of_the_pose():
+    small, large = [cr.mesh_of(Box(10, 10, 10))], [cr.mesh_of(Box(40, 40, 40))]
+    shot = cr.Shot([small, large], size=(700, 500), side=120, top=60)
+    plain, lines = shot.draw(small), shot.draw(small, dimensions=True)
+    assert plain.size == lines.size == (700, 500)
+    assert np.any(np.asarray(plain) != np.asarray(lines))

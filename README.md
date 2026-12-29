@@ -11,7 +11,7 @@ build does. It is the preview renderer shared by
 Add it to a project's `requirements.txt`, pinned to a tag:
 
 ```
-cad-render @ git+https://github.com/tom-f-oconnell/cad-render@v0.3.0
+cad-render @ git+https://github.com/tom-f-oconnell/cad-render@v0.4.0
 ```
 
 ```python
@@ -24,6 +24,10 @@ cr.save(img, "out/box.png")
 
 * `tessellate(shape, tolerance, angular)` meshes a shape, and `mesh_of` wraps
   that in a coloured `Mesh`.
+* `read_stl(path, colour, scale)` reads a binary STL file as a `Mesh`, for
+  parts that come without CAD (`scale=1000` for a file in metres).
+  `mesh.moved(offset, rotation)` is a copy in another place, so an assembly or
+  an animation meshes each part once.
 * `render(meshes, view_dir, size, clip=...)` draws an orthographic picture:
   flat shaded, outlined where depth or surface direction jumps.
   `clip=(point, normal)` cuts away everything on the normal's side, for a
@@ -57,6 +61,8 @@ cr.save(img, "out/box.png")
   cr.animation(frames, "out/steps.gif", seconds=3.5, scale=0.75)
   ```
 
+  `shot.draw(..., dimensions=...)` adds dimension lines, as `render` does.
+
   A callout's point is in the model's coordinates, and its colour, if given,
   is red, green and blue up to 255. `shot.px(point)` gives where a point is
   in the picture, and `draw_callouts` writes callouts on any picture, given
@@ -69,8 +75,9 @@ Meshes must be closed solids with outward winding, which is what
 `tessellate` makes. Except in section views, triangles facing away from the
 viewer are skipped.
 
-Each picture takes seconds to a minute. The time grows with how much of the
-picture the triangles cover, not with how many there are.
+Most pictures take a second or two, also for assemblies of a few hundred
+thousand triangles. The time grows with how much of the picture the triangles
+cover, more than with how many there are.
 
 ## Development
 
