@@ -110,7 +110,6 @@ def block(z=0.0):
 def test_shot_frames_every_pose_alike():
     low, high = block(), block(40.0)
     shot = cr.Shot([low, high], view_dir=(0, 1, 0), size=(500, 400), top=60, side=110)
-    assert len(shot.anchor.triangles) == 0
     # the frame is the box around both poses: 100 wide and 100 high, seen from the front
     assert shot.scale == pytest.approx(min((500 - 220) / 100, (340 - 24) / 100))
     assert shot.px((50, 20, 50)) == pytest.approx((250, 60 + 170))
@@ -224,3 +223,19 @@ def test_shot_draws_dimensions_of_the_pose():
     plain, lines = shot.draw(small), shot.draw(small, dimensions=True)
     assert plain.size == lines.size == (700, 500)
     assert np.any(np.asarray(plain) != np.asarray(lines))
+
+
+def test_a_surface_seen_almost_edge_on_is_not_all_outline():
+    slab = [cr.mesh_of(Box(300, 300, 10), color=(1, 1, 1))]
+    img = np.asarray(cr.render(slab, view_dir=(-0.12, 1, -0.05), size=(600, 200)).convert("L")).astype(float)
+    top = img[90:98, 250:350]  # the top face, a band some 25 pixels high
+    assert top.mean() > 90
+
+
+def test_shot_keeps_room_below():
+    cube = [cr.mesh_of(Box(40, 40, 40))]
+    shot = cr.Shot([cube], view_dir=(0, 1, 0), size=(700, 500), side=100, top=0, bottom=100)
+    assert shot.px((0, 0, -20))[1] <= 400
+    drawn = np.nonzero(np.asarray(shot.draw(cube).convert("L")).min(axis=1) < 250)[0]
+    assert drawn.max() <= 401
+    assert abs(drawn.max() - shot.px((0, 0, -20))[1]) < 3

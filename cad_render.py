@@ -132,8 +132,12 @@ def render(
     clip: tuple | None = None,
     dimensions=None,
     units: str = "mm",
+    centre=None,
 ) -> Image.Image:
     """Orthographic picture looking along ``view_dir``.
+
+    ``centre`` is the point of the model in the middle of the picture (the
+    middle of what is drawn, unless given).
 
     ``clip = (point, normal)`` hides everything on the normal's side of a
     plane, which gives a (hollow) section view.
@@ -162,6 +166,8 @@ def render(
         raise ValueError(f"a picture of {size[0]} x {size[1]} is too small for its dimension lines")
     px = fit if scale is None else scale * supersample
     cu, cv = (u0 + u1) / 2, (v0 + v1) / 2
+    if centre is not None:
+        cu, cv = np.asarray(centre, float) @ right, np.asarray(centre, float) @ true_up
 
     zbuf = np.full(w * h, np.inf)
     col = np.tile(np.asarray(background, float), (w * h, 1))
@@ -237,11 +243,21 @@ def render(
     # Outlines: where depth jumps or the surface turns sharply.
     hit = np.isfinite(zimg)
     zf = np.where(hit, zimg, 1e9)
+    # How much depth a flat surface gains per pixel to the right and down: no
+    # outline where the change is only that, on a surface seen almost edge on.
+    toward = nimg @ d
+    toward = np.where(np.abs(toward) > 1e-3, toward, np.inf)
+    slope = {(0, 1): -(nimg @ right) / toward / px, (1, 0): (nimg @ true_up) / toward / px}
     edge = np.zeros((h, w), bool)
     for dy, dx in ((0, 1), (1, 0)):
         a = zf[: h - dy, : w - dx]
         b = zf[dy:, dx:]
-        jump = np.abs(a - b) > (1.2 / px * 3 + 0.6)
+        step = b - a
+        flat = slope[dy, dx]
+        off = np.minimum(np.abs(step - flat[: h - dy, : w - dx]), np.abs(step - flat[dy:, dx:]))
+        # samples sit up to a pixel off, which on a steep surface is worth its slope
+        steep = np.minimum(np.abs(flat[: h - dy, : w - dx]), np.abs(flat[dy:, dx:]))
+        jump = off > (1.2 / px * 3 + 0.6) + 3 * steep
         na = nimg[: h - dy, : w - dx]
         nb = nimg[dy:, dx:]
         crease = (np.einsum("ijk,ijk->ij", na, nb) < 0.55) & hit[: h - dy, : w - dx] & hit[dy:, dx:]
@@ -431,10 +447,11 @@ class Shot:
         size: of a finished picture, in pixels.
         top: pixels kept free above the drawing.
         side: pixels kept free on each side of it.
+        bottom: pixels kept free below it, for dimension lines.
     """
 
-    def __init__(self, poses: list[list[Mesh]], view_dir=(-1.0, 1.4, -0.8), size=(1300, 960), top: int = 120, side: int = 285, up=(0, 0, 1)):
-        self.view_dir, self.up_dir, self.size, self.top = view_dir, up, size, top
+    def __init__(self, poses: list[list[Mesh]], view_dir=(-1.0, 1.4, -0.8), size=(1300, 960), top: int = 120, side: int = 285, up=(0, 0, 1), bottom: int = 0):
+        self.view_dir, self.up_dir, self.size, self.top, self.bottom = view_dir, up, size, top, bottom
         pts = np.vstack([m.vertices for pose in poses for m in pose])
         lo, hi = pts.min(axis=0), pts.max(axis=0)
         corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
@@ -442,11 +459,11 @@ class Shot:
         u, v = corners @ self.right, corners @ self.up
         self.cu, self.cv = (u.min() + u.max()) / 2, (v.min() + v.max()) / 2
         self.w, self.h = size[0], size[1] - top
-        if self.w <= 2 * side or self.h <= 24:
+        if self.w <= 2 * side or self.h - bottom <= 24:
             raise ValueError(f"a picture of {size[0]} x {size[1]} leaves no room for the drawing")
-        self.scale = min((self.w - 2 * side) / max(u.max() - u.min(), 1e-9), (self.h - 24) / max(v.max() - v.min(), 1e-9))
-        # a mesh without triangles: it is not drawn, but keeps render's frame where this one is
-        self.anchor = Mesh(corners, np.zeros((0, 3), dtype=np.int64))
+        self.scale = min((self.w - 2 * side) / max(u.max() - u.min(), 1e-9), (self.h - bottom - 24) / max(v.max() - v.min(), 1e-9))
+        self.cv -= bottom / 2 / self.scale
+        self.centre = self.right * self.cu + self.up * self.cv
 
     def px(self, point) -> tuple[float, float]:
         """Where a point of the model is in a finished picture."""
@@ -455,7 +472,7 @@ class Shot:
 
     def render(self, meshes: list[Mesh], **kw) -> Image.Image:
         """Only the drawing, without the room above it: ``size[0]`` wide and ``size[1] - top`` high."""
-        return render(list(meshes) + [self.anchor], view_dir=self.view_dir, up=self.up_dir, size=(self.w, self.h), scale=self.scale, **kw)
+        return render(meshes, view_dir=self.view_dir, up=self.up_dir, size=(self.w, self.h), scale=self.scale, centre=self.centre, **kw)
 
     def draw(self, meshes: list[Mesh], title: str = "", text: str = "", callouts=(), dimensions=None, units: str = "mm") -> Image.Image:
         """A picture of one pose.
@@ -466,8 +483,8 @@ class Shot:
             callouts: ``(text, point)`` or ``(text, point, colour)`` each,
                 with the point in the model's coordinates and the colour as
                 red, green and blue up to 255.
-            dimensions, units: as for ``render``. The lines go outside the box
-                around all poses, in the room that ``side`` keeps free.
+            dimensions, units: as for ``render``. The lines go outside this
+                pose, in the room that ``side`` and ``bottom`` keep free.
         """
         if dimensions is True:  # of this pose, not of the frame around all of them
             dimensions = list(meshes)
