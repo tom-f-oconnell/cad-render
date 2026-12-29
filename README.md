@@ -79,6 +79,8 @@ Most pictures take a second or two, also for assemblies of a few hundred
 thousand triangles. The time grows with how much of the picture the triangles
 cover, more than with how many there are.
 
+Changes that can break existing code are in [MIGRATING.md](MIGRATING.md).
+
 ## Development
 
 ```sh
