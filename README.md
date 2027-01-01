@@ -11,7 +11,7 @@ build does. It is the preview renderer shared by
 Add it to a project's `requirements.txt`, pinned to a tag:
 
 ```
-cad-render @ git+https://github.com/tom-f-oconnell/cad-render@v0.4.0
+cad-render @ git+https://github.com/tom-f-oconnell/cad-render@v0.5.0
 ```
 
 ```python
@@ -28,6 +28,8 @@ cr.save(img, "out/box.png")
   parts that come without CAD (`scale=1000` for a file in metres).
   `mesh.moved(offset, rotation)` is a copy in another place, so an assembly or
   an animation meshes each part once.
+* `Mesh(..., alpha=0.2)`, or `mesh.alpha = 0.2`, makes a mesh see-through, for a
+  cover that shouldn't hide what is under it.
 * `render(meshes, view_dir, size, clip=...)` draws an orthographic picture:
   flat shaded, outlined where depth or surface direction jumps.
   `clip=(point, normal)` cuts away everything on the normal's side, for a

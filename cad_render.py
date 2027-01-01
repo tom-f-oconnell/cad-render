@@ -31,12 +31,13 @@ class Mesh:
     vertices: np.ndarray  # (n, 3)
     triangles: np.ndarray  # (m, 3) int
     color: tuple[float, float, float] = (0.7, 0.7, 0.72)
+    alpha: float = 1.0  # below 1, what is behind it shows through
 
     def moved(self, offset=(0, 0, 0), rotation=None) -> Mesh:
         """A copy turned by ``rotation`` (a 3 x 3 matrix) about the origin,
         then shifted by ``offset``: one meshed part, drawn in many poses."""
         v = self.vertices if rotation is None else self.vertices @ np.asarray(rotation, float).T
-        return Mesh(v + np.asarray(offset, float), self.triangles, self.color)
+        return Mesh(v + np.asarray(offset, float), self.triangles, self.color, self.alpha)
 
 
 @dataclass
@@ -136,6 +137,10 @@ def render(
 ) -> Image.Image:
     """Orthographic picture looking along ``view_dir``.
 
+    A mesh with ``alpha`` below 1 is see-through: its front faces are tinted
+    over whatever is behind them. Use one mesh per panel, because the faces
+    at the back of a see-through mesh are not drawn.
+
     ``centre`` is the point of the model in the middle of the picture (the
     middle of what is drawn, unless given).
 
@@ -169,102 +174,114 @@ def render(
     if centre is not None:
         cu, cv = np.asarray(centre, float) @ right, np.asarray(centre, float) @ true_up
 
-    zbuf = np.full(w * h, np.inf)
-    col = np.tile(np.asarray(background, float), (w * h, 1))
-    nbuf = np.zeros((w * h, 3))
-
     light = -d + 0.35 * true_up - 0.25 * right
     light /= np.linalg.norm(light)
 
-    for m in meshes:
-        if len(m.triangles) == 0:
-            continue
-        tri = m.vertices[m.triangles]  # (T, 3, 3)
-        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-        ln = np.linalg.norm(n, axis=1)
-        keep = ln > 1e-12
-        tri, n = tri[keep], n[keep] / ln[keep, None]
-        if clip is None:
-            # The meshes are closed solids, so a triangle facing away is always
-            # hidden behind one facing the viewer (unless a section opens them).
-            front = n @ d < 0
-            tri, n = tri[front], n[front]
-        side = None
-        if clip is not None:
-            side = (tri - np.asarray(clip[0], float)) @ np.asarray(clip[1], float)
-        # Screen coordinates (pixels) and depth along the view direction.
-        sx = (tri @ right - cu) * px + w / 2
-        sy = h / 2 - (tri @ true_up - cv) * px
-        sz = tri @ d
-        shade = np.abs(n @ light)
-        shade = 0.38 + 0.62 * shade
-        # Sample each triangle finer than a pixel: in rows along its longest
-        # edge, so that a long sliver costs its area and not its length squared.
-        e = np.stack([sx, sy], axis=-1)
-        sides = np.stack([np.linalg.norm(e[:, (i + 1) % 3] - e[:, i], axis=1) for i in range(3)], axis=1)
-        first = np.argmax(sides, axis=1)  # the corner that the longest edge starts from
-        turn = (first[:, None] + np.arange(3)) % 3  # corners in order: that edge's two, then the one opposite
-        sx, sy, sz = (np.take_along_axis(q, turn, axis=1) for q in (sx, sy, sz))
-        if side is not None:
-            side = np.take_along_axis(side, turn, axis=1)
-        longest = sides.max(axis=1)
-        area2 = np.abs((sx[:, 1] - sx[:, 0]) * (sy[:, 2] - sy[:, 0]) - (sx[:, 2] - sx[:, 0]) * (sy[:, 1] - sy[:, 0]))
-        steps = np.stack([_steps(longest), _steps(area2 / np.maximum(longest, 1e-9))], axis=1)
-        for along, across in np.unique(steps, axis=0):
-            sel = np.nonzero((steps[:, 0] == along) & (steps[:, 1] == across))[0]
-            bary = _rows(int(along), int(across))  # (K, 3)
-            # Chunk so a huge group never allocates gigabytes.
-            chunk = max(1, int(4_000_000 // len(bary)))
-            for s in range(0, len(sel), chunk):
-                idx = sel[s : s + chunk]
-                x = (sx[idx] @ bary.T).ravel()
-                y = (sy[idx] @ bary.T).ravel()
-                z = (sz[idx] @ bary.T).ravel()
-                tid = np.repeat(idx, len(bary))
-                xi = np.floor(x).astype(np.int64)
-                yi = np.floor(y).astype(np.int64)
-                inside = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
-                if side is not None:
-                    inside &= (side[idx] @ bary.T).ravel() <= 0
-                xi, yi, z, tid = xi[inside], yi[inside], z[inside], tid[inside]
-                flat = yi * w + xi
-                near = z < zbuf[flat]
-                flat, z, tid = flat[near], z[near], tid[near]
-                order = np.argsort(-z, kind="stable")  # nearest written last
-                flat, z, tid = flat[order], z[order], tid[order]
-                zbuf[flat] = z
-                col[flat] = np.asarray(m.color)[None, :] * shade[tid, None]
-                nbuf[flat] = n[tid]
+    def drawn(some):
+        """(depth, colour, outlines) of some meshes, each h x w."""
+        zbuf = np.full(w * h, np.inf)
+        col = np.tile(np.asarray(background, float), (w * h, 1))
+        nbuf = np.zeros((w * h, 3))
 
-    zimg = zbuf.reshape(h, w)
-    img = col.reshape(h, w, 3)
-    nimg = nbuf.reshape(h, w, 3)
+        for m in some:
+            if len(m.triangles) == 0:
+                continue
+            tri = m.vertices[m.triangles]  # (T, 3, 3)
+            n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            ln = np.linalg.norm(n, axis=1)
+            keep = ln > 1e-12
+            tri, n = tri[keep], n[keep] / ln[keep, None]
+            if clip is None:
+                # The meshes are closed solids, so a triangle facing away is always
+                # hidden behind one facing the viewer (unless a section opens them).
+                front = n @ d < 0
+                tri, n = tri[front], n[front]
+            side = None
+            if clip is not None:
+                side = (tri - np.asarray(clip[0], float)) @ np.asarray(clip[1], float)
+            # Screen coordinates (pixels) and depth along the view direction.
+            sx = (tri @ right - cu) * px + w / 2
+            sy = h / 2 - (tri @ true_up - cv) * px
+            sz = tri @ d
+            shade = np.abs(n @ light)
+            shade = 0.38 + 0.62 * shade
+            # Sample each triangle finer than a pixel: in rows along its longest
+            # edge, so that a long sliver costs its area and not its length squared.
+            e = np.stack([sx, sy], axis=-1)
+            sides = np.stack([np.linalg.norm(e[:, (i + 1) % 3] - e[:, i], axis=1) for i in range(3)], axis=1)
+            first = np.argmax(sides, axis=1)  # the corner that the longest edge starts from
+            turn = (first[:, None] + np.arange(3)) % 3  # corners in order: that edge's two, then the one opposite
+            sx, sy, sz = (np.take_along_axis(q, turn, axis=1) for q in (sx, sy, sz))
+            if side is not None:
+                side = np.take_along_axis(side, turn, axis=1)
+            longest = sides.max(axis=1)
+            area2 = np.abs((sx[:, 1] - sx[:, 0]) * (sy[:, 2] - sy[:, 0]) - (sx[:, 2] - sx[:, 0]) * (sy[:, 1] - sy[:, 0]))
+            steps = np.stack([_steps(longest), _steps(area2 / np.maximum(longest, 1e-9))], axis=1)
+            for along, across in np.unique(steps, axis=0):
+                sel = np.nonzero((steps[:, 0] == along) & (steps[:, 1] == across))[0]
+                bary = _rows(int(along), int(across))  # (K, 3)
+                # Chunk so a huge group never allocates gigabytes.
+                chunk = max(1, int(4_000_000 // len(bary)))
+                for s in range(0, len(sel), chunk):
+                    idx = sel[s : s + chunk]
+                    x = (sx[idx] @ bary.T).ravel()
+                    y = (sy[idx] @ bary.T).ravel()
+                    z = (sz[idx] @ bary.T).ravel()
+                    tid = np.repeat(idx, len(bary))
+                    xi = np.floor(x).astype(np.int64)
+                    yi = np.floor(y).astype(np.int64)
+                    inside = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
+                    if side is not None:
+                        inside &= (side[idx] @ bary.T).ravel() <= 0
+                    xi, yi, z, tid = xi[inside], yi[inside], z[inside], tid[inside]
+                    flat = yi * w + xi
+                    near = z < zbuf[flat]
+                    flat, z, tid = flat[near], z[near], tid[near]
+                    order = np.argsort(-z, kind="stable")  # nearest written last
+                    flat, z, tid = flat[order], z[order], tid[order]
+                    zbuf[flat] = z
+                    col[flat] = np.asarray(m.color)[None, :] * shade[tid, None]
+                    nbuf[flat] = n[tid]
 
-    # Outlines: where depth jumps or the surface turns sharply.
-    hit = np.isfinite(zimg)
-    zf = np.where(hit, zimg, 1e9)
-    # How much depth a flat surface gains per pixel to the right and down: no
-    # outline where the change is only that, on a surface seen almost edge on.
-    toward = nimg @ d
-    toward = np.where(np.abs(toward) > 1e-3, toward, np.inf)
-    slope = {(0, 1): -(nimg @ right) / toward / px, (1, 0): (nimg @ true_up) / toward / px}
-    edge = np.zeros((h, w), bool)
-    for dy, dx in ((0, 1), (1, 0)):
-        a = zf[: h - dy, : w - dx]
-        b = zf[dy:, dx:]
-        step = b - a
-        flat = slope[dy, dx]
-        off = np.minimum(np.abs(step - flat[: h - dy, : w - dx]), np.abs(step - flat[dy:, dx:]))
-        # samples sit up to a pixel off, which on a steep surface is worth its slope
-        steep = np.minimum(np.abs(flat[: h - dy, : w - dx]), np.abs(flat[dy:, dx:]))
-        jump = off > (1.2 / px * 3 + 0.6) + 3 * steep
-        na = nimg[: h - dy, : w - dx]
-        nb = nimg[dy:, dx:]
-        crease = (np.einsum("ijk,ijk->ij", na, nb) < 0.55) & hit[: h - dy, : w - dx] & hit[dy:, dx:]
-        e2 = jump | crease
-        edge[: h - dy, : w - dx] |= e2
-        edge[dy:, dx:] |= e2
+        zimg = zbuf.reshape(h, w)
+        nimg = nbuf.reshape(h, w, 3)
+
+        # Outlines: where depth jumps or the surface turns sharply.
+        hit = np.isfinite(zimg)
+        zf = np.where(hit, zimg, 1e9)
+        # How much depth a flat surface gains per pixel to the right and down: no
+        # outline where the change is only that, on a surface seen almost edge on.
+        toward = nimg @ d
+        toward = np.where(np.abs(toward) > 1e-3, toward, np.inf)
+        slope = {(0, 1): -(nimg @ right) / toward / px, (1, 0): (nimg @ true_up) / toward / px}
+        edge = np.zeros((h, w), bool)
+        for dy, dx in ((0, 1), (1, 0)):
+            a = zf[: h - dy, : w - dx]
+            b = zf[dy:, dx:]
+            step = b - a
+            flat = slope[dy, dx]
+            off = np.minimum(np.abs(step - flat[: h - dy, : w - dx]), np.abs(step - flat[dy:, dx:]))
+            # samples sit up to a pixel off, which on a steep surface is worth its slope
+            steep = np.minimum(np.abs(flat[: h - dy, : w - dx]), np.abs(flat[dy:, dx:]))
+            jump = off > (1.2 / px * 3 + 0.6) + 3 * steep
+            na = nimg[: h - dy, : w - dx]
+            nb = nimg[dy:, dx:]
+            crease = (np.einsum("ijk,ijk->ij", na, nb) < 0.55) & hit[: h - dy, : w - dx] & hit[dy:, dx:]
+            e2 = jump | crease
+            edge[: h - dy, : w - dx] |= e2
+            edge[dy:, dx:] |= e2
+        return zimg, col.reshape(h, w, 3), edge
+
+    zimg, img, edge = drawn([m for m in meshes if m.alpha >= 1])
     img[edge] *= 0.25
+    # See-through meshes go on top one at a time, the furthest first. Their
+    # outlines are drawn stronger than their faces, or the shape gets lost.
+    clear = [m for m in meshes if m.alpha < 1 and len(m.triangles)]
+    for m in sorted(clear, key=lambda m: -float((m.vertices @ d).mean())):
+        z, face, line = drawn([m])
+        face[line] *= 0.25
+        cover = np.where(line, min(1.0, m.alpha + 0.35), m.alpha) * (np.isfinite(z) & (z < zimg))
+        img += cover[..., None] * (face - img)
 
     out = Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8))
     if supersample > 1:

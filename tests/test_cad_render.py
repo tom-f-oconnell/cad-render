@@ -239,3 +239,20 @@ def test_shot_keeps_room_below():
     drawn = np.nonzero(np.asarray(shot.draw(cube).convert("L")).min(axis=1) < 250)[0]
     assert drawn.max() <= 401
     assert abs(drawn.max() - shot.px((0, 0, -20))[1]) < 3
+
+
+def test_see_through_mesh_tints_what_is_behind_it():
+    red = cr.mesh_of(Box(20, 20, 20), color=(1, 0, 0))
+    pane = cr.mesh_of(Box(60, 2, 60), color=(0, 0, 1)).moved((0, -40, 0))
+    kw = dict(view_dir=(0, 1, 0), size=(300, 300), dimensions=None)
+
+    def middle(alpha):
+        pane.alpha = alpha
+        return np.asarray(cr.render([red, pane], **kw))[150, 150].astype(int)
+
+    solid, clear = middle(1.0), middle(0.25)
+    assert solid[0] < 10 < solid[2]
+    assert clear[0] > 3 * clear[2] > 30  # mostly red, tinted blue
+    behind = cr.render([red, pane.moved((0, 80, 0))], **kw)  # a pane behind the box doesn't tint it
+    assert np.asarray(behind)[150, 150][2] < 5
+    assert pane.moved((1, 0, 0)).alpha == 0.25
